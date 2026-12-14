@@ -383,7 +383,6 @@ The DVARS and mean square error timecourses are also saved as a CSV in motion_da
 import numpy as np
 import SimpleITK as sitk
 from rabies.utils import copyInfo_3DImage
-from rabies.confound_correction_pkg.utils import get_DVARS
 
 def cosine_similarity(X,Y): 
     X_ = X.copy()
@@ -396,8 +395,9 @@ def cosine_similarity(X,Y):
 
 
 def get_SD(img):
-    array = sitk.GetArrayFromImage(img)
+    array = sitk.GetArrayViewFromImage(img) # view of the image buffer, avoids a copy of the timeseries
     std = array.std(axis=0)
+    del array
     std_image = copyInfo_3DImage(
         sitk.GetImageFromArray(std, isVector=False), img)
     return std_image
@@ -417,6 +417,36 @@ def get_motion_R2(timeseries_img, translations,rotations):
     R2_img = sitk.GetImageFromArray(R2_spatial.reshape(timeseries_4d.shape[1:]))
     R2_img = copyInfo_3DImage(R2_img, timeseries_img)
     return R2_img
+
+
+def framewise_HMC_metrics(img, ref_img_array, get_cosine=False):
+    """
+    Computes, for each volume of a 4D SITK image, the mean square error relative to the reference volume, the DVARS,
+    and optionally the cosine distance to the reference. Volumes are read one at a time from a view of the image
+    buffer (no copy of the timeseries), and each computation is done in float64 on a single volume.
+
+    Returns mse (shape (T,)), DVARS (shape (T,), first value is NaN) and D_Sc (shape (T,), or None).
+    """
+    timeseries_view = sitk.GetArrayViewFromImage(img) # (t, z, y, x) view, only valid while img exists
+    num_volumes = timeseries_view.shape[0]
+    mse = np.zeros(num_volumes)
+    DVARS = np.zeros(num_volumes)
+    D_Sc = np.zeros(num_volumes) if get_cosine else None
+    if get_cosine:
+        ref_norm = np.sqrt((ref_img_array ** 2).sum())
+
+    prev_vol = None
+    for t in range(num_volumes):
+        vol = timeseries_view[t].flatten().astype(float)
+        mse[t] = np.mean((vol - ref_img_array)**2) # mean square error
+        if get_cosine:
+            D_Sc[t] = 1-vol.dot(ref_img_array)/(np.sqrt((vol ** 2).sum())*ref_norm)
+        if prev_vol is not None:
+            DVARS[t] = np.sqrt(np.mean((vol - prev_vol)**2))
+        prev_vol = vol
+    DVARS[0] = None # first index is not sensible, as in rabies.confound_correction_pkg.utils.get_DVARS
+    del timeseries_view
+    return mse, DVARS, D_Sc
 
 
 def HMC_derivatives(in_img, in_ref, motcorr_params_file, n_procs=1, get_R2=False, get_cosine=False):
@@ -468,22 +498,13 @@ def HMC_derivatives(in_img, in_ref, motcorr_params_file, n_procs=1, get_R2=False
     translations = np.array([df[par] for par in ['TransX', 'TransY', 'TransZ']]).T
     rotations = np.array([df[par] for par in ['EulerX', 'EulerY', 'EulerZ']]).T
 
-    num_volumes = img_preHMC.GetSize()[3]
-    ref_img_array = sitk.GetArrayFromImage(ref_img).reshape(-1,1).astype(float)
-    timeseries_preHMC = sitk.GetArrayFromImage(img_preHMC).reshape(num_volumes,-1).astype(float)
-    timeseries_postHMC = sitk.GetArrayFromImage(img_postHMC).reshape(num_volumes,-1).astype(float)
-    
-    D_Sc_preHMC = 1-cosine_similarity(timeseries_preHMC.T,ref_img_array) if get_cosine else None
-    D_Sc_postHMC = 1-cosine_similarity(timeseries_postHMC.T,ref_img_array) if get_cosine else None
+    # the metrics are computed one volume at a time, from a view of the SITK image buffer, to avoid
+    # holding (or creating temporaries of) full copies of the timeseries, which made this node very RAM-intensive
+    ref_img_array = sitk.GetArrayFromImage(ref_img).flatten().astype(float)
+    mse_preHMC, DVARS_preHMC, D_Sc_preHMC = framewise_HMC_metrics(img_preHMC, ref_img_array, get_cosine=get_cosine)
+    mse_postHMC, DVARS_postHMC, D_Sc_postHMC = framewise_HMC_metrics(img_postHMC, ref_img_array, get_cosine=get_cosine)
+    del ref_img_array
 
-    mse_preHMC = np.mean((timeseries_preHMC.T - ref_img_array)**2, axis=0) # taking mean square error
-    mse_postHMC = np.mean((timeseries_postHMC.T - ref_img_array)**2, axis=0) # taking mean square error
-
-    DVARS_preHMC = get_DVARS(timeseries_preHMC)
-    DVARS_postHMC = get_DVARS(timeseries_postHMC)
-
-    del ref_img_array, timeseries_preHMC, timeseries_postHMC
-    
     img_preHMC_SD = get_SD(img_preHMC)
     img_postHMC_SD = get_SD(img_postHMC)
 
