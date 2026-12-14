@@ -5,7 +5,7 @@
 ```{figure} ../pics/confound_correction.png
 :alt: Diagram of the RABIES confound correction workflow
 
-The confound correction workflow.
+The confound correction workflow. Note that the order of steps do not reflect the implementation order described below.
 ```
 
 The confound correction workflow brings together a broad set of standard tools
@@ -14,7 +14,7 @@ and is structured to prevent the re-introduction of confounds, as recommended
 in {cite}`Power2014-yf` and {cite}`Lindquist2019-lq`.
 
 Every operation is optional (at minimum the temporal mean is removed), and a set of operations can be
-selected to design a customised workflow.
+selected to design a customised workflow. Operations are applied in the order listed below.
 
 ```{important}
 There is no universally optimal correction strategy. We provide guidelines for
