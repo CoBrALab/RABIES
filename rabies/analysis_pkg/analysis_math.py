@@ -49,30 +49,161 @@ def mse(X, Y, w):  # function that computes the Mean Square Error (MSE)
     return np.mean((Y-np.matmul(X, w))**2)
 
 
-def dual_regression(all_IC_vectors, timeseries):
-    ### compute dual regression
-    ### Here, we adopt an approach where the algorithm should explain the data
-    ### as a linear combination of spatial maps. The data itself, is only temporally
-    ### detrended, and not spatially centered, which could cause inconsistencies during
-    ### linear regression according to https://mandymejia.com/2018/03/29/the-role-of-centering-in-dual-regression/#:~:text=Dual%20regression%20requires%20centering%20across%20time%20and%20space&text=time%20points.,each%20time%20course%20at%20zero
-    ### The fMRI timeseries aren't assumed theoretically to be spatially centered, and
-    ### this measure would be removing global signal variations which we are interested in.
-    ### Thus we prefer to avoid this step here, despite modelling limitations.
-    X = all_IC_vectors.T
+def dual_regression(all_IC_vectors, timeseries, temporal_demean=False, spatial_centering=False, z_maps=False):
+    """Dual regression of a set of spatial maps onto a timeseries.
+
+    Parameters
+    ----------
+    all_IC_vectors : numpy.ndarray of shape (n_ICs, n_voxels)
+        The spatial maps (e.g. ICA priors).
+    timeseries : numpy.ndarray of shape (n_timepoints, n_voxels)
+        The fMRI timeseries.
+    temporal_demean : bool, default=False
+        Remove the temporal mean of each voxel before both regression stages.
+    spatial_centering : bool, default=False
+        For stage 1 only, center each frame of the timeseries and each spatial map to a mean
+        of 0 across voxels (as ``fsl_glm --demean`` in FSL's dual_regression stage 1). Stage
+        2 is still fitted on the original timeseries without spatial centering, to reproduce
+        FSL's implementation (i.e. ``fsl_glm --demean`` in stage 2 only centers across
+        time).
+    z_maps : bool, default=False
+        Additionally output the stage 2 coefficients converted to Z statistics (coefficient
+        / standard error, as a t value converted to a Z value with the same tail
+        probability), as with ``fsl_glm --out_z`` in FSL's dual_regression stage 2.
+
+    Returns
+    -------
+    DR : dict
+        ``'C'`` : numpy.ndarray of shape (n_voxels, n_ICs), the variance-normalized spatial
+        maps.
+        ``'W'`` : numpy.ndarray of shape (n_timepoints, n_ICs), the variance-normalized
+        timecourses.
+        ``'S'`` : numpy.ndarray of shape (n_ICs,), the scaling of each spatial map, such
+        that the timeseries is modelled as ``W.dot((S*C).T)``.
+        ``'Z'`` : numpy.ndarray of shape (n_voxels, n_ICs), only if ``z_maps=True``. The Z
+        statistic of each stage 2 coefficient (``S*C``).
+
+    Notes
+    -----
+    Because both regression stages are fitted without an intercept, centering of the data
+    along time and space axes must be controlled before the regressions. Centering before
+    the regression can have potentially substantial impact on the downstream results (see
+    https://web.archive.org/web/20230608225935/https://mandymejia.com/2018/03/29/the-role-of-centering-in-dual-regression/).
+
+    In all cases, the data should be temporally demeaned/detrended (RABIES
+    confound_correction always does this outside this function, unless
+    ``--keep_EPI_average`` is selected; otherwise this can be done internally with
+    ``temporal_demean=True``). Otherwise, the mean image, i.e. the EPI anatomical contrast,
+    which is not BOLD, dominates both stages: it projects onto the stage 1 timecourses, and
+    the stage 2 coefficients are then effectively trying to recapitulate it.
+
+    On the other hand, spatial centering is optional, and will remove the spatial mean of
+    each frame and each map before stage 1, so that the timecourses depend only on the
+    spatial patterns of the maps, at the cost of discarding the global signal from the stage
+    1 fit. Whether this should be applied depends on how the input ICA components were
+    derived, your statistical approach, and whether you want to apply some internal
+    correction of global fluctuations or keep those fluctuations.
+
+    - RABIES's default: no spatial centering is applied, so as to model the effect of global
+      signal fluctuations, which can be of interest to mapping network-level VS global
+      effects. Global signal corrections should be generally controlled at an earlier stage
+      of the pipeline if desired. We also prefer this default option to minimize internal
+      modifications of the data. Finally, this is also a more faithful implementation to the
+      MELODIC ICA model (see below).
+
+    - ICA obtained through FSL's MELODIC (with default options, i.e. without
+      ``--remove_meantc``): does not center the data across voxels before estimating the
+      spatial maps. Spatial centering is used only to compute the covariance for PCA
+      dimensionality estimation and whitening, and the maps are computed from the data that
+      are not spatially centered. The MELODIC model of the data is thus a linear combination
+      of the maps, without a separate global (spatially uniform) term, and the maps can have
+      a non-zero spatial mean. Stage 1 without spatial centering is consistent with that
+      model, and keeps the global signal variations that project onto the maps. This
+      consistency is however approximate when the maps are MELODIC's ``melodic_IC`` outputs,
+      which are rescaled voxelwise into Z-like values.
+
+    - FSL's dual_regression: spatial centering is always applied in stage 1 only
+      (``fsl_glm --demean``). To produce outputs that closely match (although not perfectly)
+      FSL's dual_regression results, use ``temporal_demean=True`` and
+      ``spatial_centering=True``, and also include ``z_maps=True`` to obtain the Z maps.
+    """
+    if temporal_demean:
+        timeseries = timeseries - timeseries.mean(axis=0)
     Y = timeseries.T
+    del timeseries
+
+    if spatial_centering:
+        X = (all_IC_vectors - all_IC_vectors.mean(axis=1, keepdims=True)).T
+        Y1 = Y - Y.mean(axis=0, keepdims=True)
+    else:
+        X = all_IC_vectors.T
+        Y1 = Y
     # for one given volume, it's values can be expressed through a linear combination of the components
-    W = closed_form(X, Y, intercept=False).T
+    W = closed_form(X, Y1, intercept=False).T
+    del X, Y1
     W /= np.sqrt((W ** 2).mean(axis=0)) # the temporal domain is variance-normalized so that the weights are contained in the spatial maps
 
     # for a given voxel timeseries, it's signal can be explained a linear combination of the component timecourses
     C = closed_form(W, Y.T, intercept=False).T
+
+    if z_maps:
+        Z = coefficients_to_z(W, Y.T, C)
 
     S = np.sqrt((C ** 2).mean(axis=0)) # the component variance/scaling is taken from the spatial maps
     C /= S # the spatial maps are variance normalized; the variance is stored in S
 
     # we thus output a model of the timeseries of the form X = W.dot((S*C).T)
     DR = {'C':C, 'W':W, 'S':S}
+    if z_maps:
+        DR['Z'] = Z
     return DR
+
+
+def coefficients_to_z(X, Y, B):
+    """Convert least-squares coefficients into Z statistics.
+
+    X: observations by regressors design matrix, Y: observations by elements data,
+    B: elements by regressors least-squares coefficients of Y on X (without intercept).
+    Returns the Z statistic of each coefficient, of shape elements by regressors.
+
+    Written from the standard ordinary least squares formulas: residual variance
+    sigma^2 = RSS / dof with dof = n - p (n observations, p regressors), standard error
+    SE_j = sqrt(sigma^2 * [(X^T X)^-1]_jj), t = B / SE, and Z is the standard normal value
+    with the same tail probability as t under a t distribution with dof degrees of freedom.
+    This is the same computation as FSL's fsl_glm, which produces the Z maps of FSL's
+    dual_regression (``basicGLM::olsfit`` in melhlprfns.cc, and the dof set in fsl_glm.cc,
+    FSL MELODIC repository https://git.fmrib.ox.ac.uk/fsl/melodic, tag 2601.3), except
+    that fsl_glm with ``--demean`` uses dof = n - p - 1 to account for the removed mean.
+
+    The dof used here is only approximate: it does not account for the degrees of freedom
+    already consumed before this regression, such as temporal demeaning/detrending, nuisance
+    regression, frequency filtering or ICA-based cleaning during confound correction. The
+    true dof is therefore lower than n - p, and the Z statistics are somewhat inflated.
+
+    The conversion from t to Z follows nilearn (``z_score`` in nilearn/_utils/glm.py, used
+    by ``nilearn.glm.contrasts.Contrast.z_score``; read in nilearn 0.7.1): the p values are
+    clipped to [1e-300, 1 - 1e-16] before conversion to avoid infinite values, which caps
+    the Z statistics at about +/-37, and negative statistics are converted from the
+    cumulative distribution function for numerical precision.
+    """
+    from scipy import stats
+    n, p = X.shape
+    dof = n - p
+    residuals = Y - X.dot(B.T)
+    sigma2 = (residuals ** 2).sum(axis=0) / dof # residual variance of each element
+    del residuals
+    se = np.sqrt(np.outer(sigma2, np.diag(np.linalg.inv(X.T.dot(X))))) # standard error of each coefficient
+    t = B / se
+
+    # convert t values to Z values with the same tail probability, as in nilearn: p values
+    # are clipped to avoid infinite Z values (|Z| is capped at about 37), and the Z value is
+    # taken from the cumulative distribution function for negative statistics
+    p = np.clip(stats.t.sf(t, dof), 1e-300, 1 - 1e-16)
+    one_minus_p = np.clip(stats.t.cdf(t, dof), 1e-300, 1 - 1e-16)
+    z = stats.norm.isf(p)
+    use_cdf = z < 0
+    z[use_cdf] = stats.norm.ppf(one_minus_p[use_cdf])
+    return z
 
 
 '''
