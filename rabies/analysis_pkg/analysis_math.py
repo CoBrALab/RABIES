@@ -179,12 +179,6 @@ def coefficients_to_z(X, Y, B):
     already consumed before this regression, such as temporal demeaning/detrending, nuisance
     regression, frequency filtering or ICA-based cleaning during confound correction. The
     true dof is therefore lower than n - p, and the Z statistics are somewhat inflated.
-
-    The conversion from t to Z follows nilearn (``z_score`` in nilearn/_utils/glm.py, used
-    by ``nilearn.glm.contrasts.Contrast.z_score``; read in nilearn 0.7.1): the p values are
-    clipped to [1e-300, 1 - 1e-16] before conversion to avoid infinite values, which caps
-    the Z statistics at about +/-37, and negative statistics are converted from the
-    cumulative distribution function for numerical precision.
     """
     from scipy import stats
     n, p = X.shape
