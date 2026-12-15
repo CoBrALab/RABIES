@@ -261,8 +261,10 @@ def compute_signal_regressors(timeseries, nuisance_regressors, brain_mask_idx, W
             masked_timeseries = timeseries[:,combined_mask_idx]
 
             from sklearn.decomposition import PCA
+            # a fixed random_state makes the output reproducible across runs, since sklearn may
+            # select a randomized SVD solver depending on the data size
             if method == 'aCompCor_percent':
-                pca = PCA()
+                pca = PCA(random_state=0)
                 comp_timeseries = pca.fit_transform(masked_timeseries)
                 explained_variance = pca.explained_variance_ratio_
                 cum_var = 0
@@ -276,7 +278,7 @@ def compute_signal_regressors(timeseries, nuisance_regressors, brain_mask_idx, W
 
             elif method == 'aCompCor_5':
                 num_comp = 5
-                pca = PCA(n_components=num_comp)
+                pca = PCA(n_components=num_comp, random_state=0)
                 comp_timeseries = pca.fit_transform(masked_timeseries)
 
             # double check that a singular matrix is not outputed
